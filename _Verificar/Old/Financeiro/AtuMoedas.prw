@@ -315,6 +315,13 @@ If !Empty(cTexto) .And. !Empty(cEOL)             // Se o Arquivo Existe e Sua Es
             //
          Endif
          //
+         If cCodMoe == "030"                     // Boliviano/Bolivia (BOB)
+            //
+            nValMoe16 := nCompra
+            nValMoe17 := nVenda
+            //
+         Endif
+         //         
          If cCodMoe == "055"                     // Coroa Dinamarquesa (DKK)
             //
          Endif
