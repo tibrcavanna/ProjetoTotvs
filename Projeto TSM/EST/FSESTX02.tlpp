@@ -1,0 +1,1042 @@
+#Include 'Totvs.ch'
+#Include 'tlpp-core.th'
+
+namespace custom.cavanna.estoque
+
+/*/{Protheus.doc} FSESTX02
+    Tela de Integração com ICAM (WMS externo - webservice servizi_xchange).
+    Substitui a rotina legada INTEICAM com os parametros na propria tela
+    (TWebEngine + TWebChannel), recarregando o grid dinamicamente a cada
+    alteracao de filtro, com consulta padrão nos campos e envio SOAP ao ICAM.
+    @type    function
+    @author  Israel Machado
+    @since   01/06/2026
+    @version 1.0
+/*/
+User Function FSESTX02()
+    Local a_Area      := FWGetArea()
+    Local c_HtmlData  := ""
+    Local c_WebDir    := SuperGetMV("FS_WEBDIR", .F., "\system\")
+    Local c_LocalHtml := c_WebDir + "integ_icam.html"
+    Local c_LocalJs   := c_WebDir + "twebchannel.js"
+    Local c_WebUrl    := ""
+    Local n_Hdl       := 0
+    Local a_Tamanho   := FWGetDialogSize(oMainWnd)
+    Local o_WebEngine := Nil
+    Local o_WebChan   := Nil
+    Private o_Dlg     := Nil
+
+    // Garante que o diretório web (FS_WEBDIR) e suas subpastas existam
+    If !fChkDir(c_WebDir)
+        MsgStop("Não foi possível acessar/criar o diretório web: " + c_WebDir, "Integração ICAM")
+        FWRestArea(a_Area)
+        Return
+    EndIf
+
+    o_WebChan := TWebChannel():New()
+    o_WebChan:bJsToAdvpl := {|self, key, value| fProcessaJS(self, key, value) }
+    o_WebChan:Connect()
+
+    n_Hdl := fCreate(c_LocalJs)
+    If n_Hdl == -1
+        MsgStop("Não foi possível criar o arquivo temporário: " + c_LocalJs, "Integração ICAM")
+        If o_WebChan != Nil
+            o_WebChan:Disconnect()
+        EndIf
+        FWRestArea(a_Area)
+        Return
+    EndIf
+    fWrite(n_Hdl, GetApoRes("twebchannel.js"))
+    fClose(n_Hdl)
+    CpyF2Web(c_LocalJs, .T.)
+
+    c_HtmlData := fGetHtmlLayout()
+    c_HtmlData := StrTran(c_HtmlData, "{{PORTA_WEBSOCKET}}", cValToChar(o_WebChan:nPort))
+
+    n_Hdl := fCreate(c_LocalHtml)
+    If n_Hdl == -1
+        MsgStop("Não foi possível criar o arquivo temporário: " + c_LocalHtml, "Integração ICAM")
+        If o_WebChan != Nil
+            o_WebChan:Disconnect()
+        EndIf
+        FWRestArea(a_Area)
+        Return
+    EndIf
+    fWrite(n_Hdl, EncodeUTF8(c_HtmlData))
+    fClose(n_Hdl)
+    c_WebUrl := CpyF2Web(c_LocalHtml, .T.)
+
+    DEFINE MSDIALOG o_Dlg TITLE "Integração com ICAM" FROM a_Tamanho[1], a_Tamanho[2] TO a_Tamanho[3], a_Tamanho[4] PIXEL
+        o_WebEngine := TWebEngine():New(o_Dlg, 0, 0, a_Tamanho[4], a_Tamanho[3], "", o_WebChan:nPort)
+        o_WebEngine:Align := CONTROL_ALIGN_ALLCLIENT
+        o_WebEngine:Navigate(c_WebUrl)
+    ACTIVATE MSDIALOG o_Dlg CENTERED
+
+    If o_WebChan != Nil
+        o_WebChan:Disconnect()
+    EndIf
+
+    FWRestArea(a_Area)
+Return
+
+/*/{Protheus.doc} fChkDir
+    Garante que o diretório informado (e suas subpastas) exista, criando os
+    niveis que faltarem. Caminho relativo ao rootpath do AppServer.
+    @type    function
+    @author  Israel Machado
+    @since   01/06/2026
+    @param   c_Dir, character, diretório a verificar/criar
+    @return  l_Ok, logical, .T. se o diretório existe ou foi criado com sucesso
+/*/
+Static Function fChkDir(c_Dir)
+    Local l_Ok    := .T.
+    Local c_Acum  := ""
+    Local a_Parts := {}
+    Local n_I     := 0
+
+    c_Dir := StrTran(AllTrim(c_Dir), "/", "\")
+
+    If Empty(c_Dir) .Or. ExistDir(c_Dir)
+        Return l_Ok
+    EndIf
+
+    // Preserva a barra inicial (caminho a partir do rootpath)
+    If Left(c_Dir, 1) == "\"
+        c_Acum := "\"
+    EndIf
+
+    a_Parts := StrTokArr2(c_Dir, "\", .F.)
+    For n_I := 1 To Len(a_Parts)
+        If Empty(a_Parts[n_I])
+            Loop
+        EndIf
+        c_Acum += a_Parts[n_I] + "\"
+        If !ExistDir(c_Acum) .And. MakeDir(c_Acum) != 0
+            l_Ok := .F.
+            Exit
+        EndIf
+    Next
+Return l_Ok
+
+/*/{Protheus.doc} fProcessaJS
+    Roteador de mensagens JS->AdvPL da tela de Integração.
+    @type    function
+    @author  Israel Machado
+    @since   01/06/2026
+    @param   self,   object,    instancia TWebChannel
+    @param   c_Key,  character, chave da mensagem
+    @param   c_Value,character, payload JSON em UTF-8
+/*/
+Static Function fProcessaJS(self, c_Key, c_Value)
+    c_Value := DecodeUTF8(c_Value)
+    Do Case
+        Case c_Key == "BuscarDados"
+            fGetDados(self, c_Value)
+        Case c_Key == "ConsultaPadrao"
+            fConsultaPadrao(self, c_Value)
+        Case c_Key == "EnviarIntegracao"
+            fEnviaInteg(self, c_Value)
+        Case c_Key == "FecharTela"
+            IF o_Dlg != NIL
+                o_Dlg:End()
+            ENDIF
+    EndCase
+Return
+
+/*/{Protheus.doc} fGetDados
+    Executa a query do tipo de movimento selecionado e devolve ao JS o JSON
+    com a definicao de colunas (dinamica por tipo) e os registros pendentes.
+    @type    function
+    @author  Israel Machado
+    @since   01/06/2026
+    @param   o_Channel,    object,    instancia TWebChannel para retorno
+    @param   c_JsonFiltros,character, JSON com filtros (tipo e faixas do tipo 7)
+/*/
+Static Function fGetDados(o_Channel, c_JsonFiltros)
+    Local a_Cols     := {}
+    Local c_Query    := ""
+    Local c_Alias    := GetNextAlias()
+    Local a_Itens    := {}
+    Local a_ColsJson := {}
+    Local o_Filtros  := JsonObject():New()
+    Local o_It       := Nil
+    Local o_Col      := Nil
+    Local n_I        := 0
+    Local c_Tipo     := ""
+    Local x_Val      := Nil
+    Local a_Area     := FWGetArea()
+    Local o_Ret      := JsonObject():New()
+    Local c_Json     := ""
+    Local n_Size     := 100
+    Local n_Page     := 1
+    Local n_Skip     := 0
+    Local n_Cont     := 0
+    Local l_HasNext  := .F.
+    Local c_AlsCnt   := ""
+    Local n_Total    := 0
+    Local n_TotPag   := 1
+
+    If !Empty(c_JsonFiltros)
+        o_Filtros:FromJson(c_JsonFiltros)
+    EndIf
+    If !Empty(o_Filtros['tipo'])
+        c_Tipo := o_Filtros['tipo']
+    EndIf
+    If !Empty(o_Filtros['page'])
+        n_Page := o_Filtros['page']
+    EndIf
+    If o_Filtros['pageSize'] != Nil
+        n_Size := o_Filtros['pageSize']
+    EndIf
+    n_Skip := (n_Page - 1) * n_Size
+
+    a_Cols  := fColsDef(c_Tipo)
+
+    // Total de registros (para paginacao "X de Y")
+    c_AlsCnt := GetNextAlias()
+    MPSysOpenQuery(fMontaQuery(c_Tipo, a_Cols, o_Filtros, .T.), c_AlsCnt)
+    n_Total := (c_AlsCnt)->QTD
+    (c_AlsCnt)->(DbCloseArea())
+    If n_Total <= 0 .Or. n_Size <= 0
+        n_TotPag := 1
+    Else
+        n_TotPag := Int((n_Total - 1) / n_Size) + 1
+    EndIf
+
+    c_Query := fMontaQuery(c_Tipo, a_Cols, o_Filtros, .F.)
+
+    MPSysOpenQuery(c_Query, c_Alias)
+
+    n_Cont := 0
+    While n_Cont < n_Skip .And. !(c_Alias)->(Eof())
+        (c_Alias)->(DbSkip())
+        n_Cont++
+    EndDo
+
+    n_Cont := 0
+    While !(c_Alias)->(Eof()) .And. (n_Size <= 0 .Or. n_Cont < n_Size)
+        o_It := JsonObject():New()
+        For n_I := 1 To Len(a_Cols)
+            x_Val := (c_Alias)->(FieldGet(FieldPos(a_Cols[n_I][1])))
+            o_It[a_Cols[n_I][1]] := fFmtVal(x_Val, a_Cols[n_I][3])
+        Next
+        o_It['recno'] := (c_Alias)->RECNOSQL
+        aAdd(a_Itens, o_It)
+        n_Cont++
+        (c_Alias)->(DbSkip())
+    EndDo
+    l_HasNext := !(c_Alias)->(Eof())
+    (c_Alias)->(DbCloseArea())
+
+    For n_I := 1 To Len(a_Cols)
+        o_Col := JsonObject():New()
+        o_Col['campo']  := a_Cols[n_I][1]
+        o_Col['titulo'] := a_Cols[n_I][2]
+        o_Col['tipo']   := a_Cols[n_I][3]
+        aAdd(a_ColsJson, o_Col)
+    Next
+
+    o_Ret['tipo']       := c_Tipo
+    o_Ret['page']       := n_Page
+    o_Ret['totalPages'] := n_TotPag
+    o_Ret['total']      := n_Total
+    o_Ret['hasNext']    := l_HasNext
+    o_Ret['colunas']    := a_ColsJson
+    o_Ret['itens']      := a_Itens
+    c_Json := o_Ret:ToJson()
+    o_Channel:AdvplToJs("CarregarGrid", c_Json)
+
+    FWRestArea(a_Area)
+Return
+
+
+/*/{Protheus.doc} fColsDef
+    Retorna a definicao de colunas {campo, titulo, tipo} para o tipo de
+    movimento informado. Tipo: C=caracter, N=numerico, D=data.
+    @type    function
+    @author  Israel Machado
+    @since   01/06/2026
+    @param   c_Tipo, character, tipo de movimento (1 a 7)
+    @return  a_Cols, array, lista de colunas do grid
+/*/
+Static Function fColsDef(c_Tipo)
+    Local a_Cols := {}
+
+    Do Case
+        Case c_Tipo == "1" // Solicitacao ao Armazem (SCP)
+            aAdd(a_Cols, {"CP_NUM",     RetTitle("CP_NUM"),     "C"})
+            aAdd(a_Cols, {"CP_ITEM",    RetTitle("CP_ITEM"),    "C"})
+            aAdd(a_Cols, {"CP_PRODUTO", RetTitle("CP_PRODUTO"), "C"})
+            aAdd(a_Cols, {"CP_DESCRI",  RetTitle("CP_DESCRI"),  "C"})
+            aAdd(a_Cols, {"CP_UM",      RetTitle("CP_UM"),      "C"})
+            aAdd(a_Cols, {"CP_QUANT",   RetTitle("CP_QUANT"),   "N"})
+            aAdd(a_Cols, {"CP_QUJE",    RetTitle("CP_QUJE"),    "N"})
+            aAdd(a_Cols, {"CP_EMISSAO", RetTitle("CP_EMISSAO"), "D"})
+            aAdd(a_Cols, {"CP_DATPRF",  RetTitle("CP_DATPRF"),  "D"})
+            aAdd(a_Cols, {"CP_LOCAL",   RetTitle("CP_LOCAL"),   "C"})
+            aAdd(a_Cols, {"CP_OBS",     RetTitle("CP_OBS"),     "C"})
+            aAdd(a_Cols, {"CP_SOLICIT", RetTitle("CP_SOLICIT"), "C"})
+
+        Case c_Tipo == "2" // Enderecamento (SDB)
+            aAdd(a_Cols, {"DB_ITEM",    RetTitle("DB_ITEM"),    "C"})
+            aAdd(a_Cols, {"DB_PRODUTO", RetTitle("DB_PRODUTO"), "C"})
+            aAdd(a_Cols, {"DB_LOCAL",   RetTitle("DB_LOCAL"),   "C"})
+            aAdd(a_Cols, {"DB_LOCALIZ", RetTitle("DB_LOCALIZ"), "C"})
+            aAdd(a_Cols, {"DB_QUANT",   RetTitle("DB_QUANT"),   "N"})
+            aAdd(a_Cols, {"DB_DATA",    RetTitle("DB_DATA"),    "D"})
+            aAdd(a_Cols, {"DB_DOC",     RetTitle("DB_DOC"),     "C"})
+            aAdd(a_Cols, {"DB_SERIE",   RetTitle("DB_SERIE"),   "C"})
+            aAdd(a_Cols, {"DB_CLIFOR",  RetTitle("DB_CLIFOR"),  "C"})
+            aAdd(a_Cols, {"DB_LOJA",    RetTitle("DB_LOJA"),    "C"})
+            aAdd(a_Cols, {"DB_TIPONF",  RetTitle("DB_TIPONF"),  "C"})
+            aAdd(a_Cols, {"DB_TM",      RetTitle("DB_TM"),      "C"})
+            aAdd(a_Cols, {"DB_ORIGEM",  RetTitle("DB_ORIGEM"),  "C"})
+
+        Case c_Tipo >= "3" .And. c_Tipo <= "6" // Movimentos internos / transferencias (SD3)
+            aAdd(a_Cols, {"D3_DOC",   RetTitle("D3_DOC"),   "C"})
+            aAdd(a_Cols, {"D3_COD",   RetTitle("D3_COD"),   "C"})
+            aAdd(a_Cols, {"D3_LOCAL", RetTitle("D3_LOCAL"), "C"})
+            aAdd(a_Cols, {"D3_QUANT", RetTitle("D3_QUANT"), "N"})
+            aAdd(a_Cols, {"D3_UM",    RetTitle("D3_UM"),    "C"})
+
+        Case c_Tipo == "7" // Cadastro de Produtos (SB1)
+            aAdd(a_Cols, {"B1_COD",   RetTitle("B1_COD"),   "C"})
+            aAdd(a_Cols, {"B1_DESC",  RetTitle("B1_DESC"),  "C"})
+            aAdd(a_Cols, {"B1_TIPO",  RetTitle("B1_TIPO"),  "C"})
+            aAdd(a_Cols, {"B1_UM",    RetTitle("B1_UM"),    "C"})
+            aAdd(a_Cols, {"B1_GRUPO", RetTitle("B1_GRUPO"), "C"})
+    EndCase
+Return a_Cols
+
+/*/{Protheus.doc} fMontaQuery
+    Monta a query SQL do tipo de movimento, selecionando apenas os campos das
+    colunas + R_E_C_N_O_, com filtro de filial e deletados. As faixas (produto,
+    tipo, grupo) so se aplicam ao tipo 7 e usam FWPreparedStatement.
+    @type    function
+    @author  Israel Machado
+    @since   01/06/2026
+    @param   c_Tipo,    character, tipo de movimento (1 a 7)
+    @param   a_Cols,    array,     definicao de colunas (fColsDef)
+    @param   o_Filtros, object,    filtros recebidos do JS (faixas do tipo 7)
+    @return  c_Sql, character, query pronta para MPSysOpenQuery
+/*/
+Static Function fMontaQuery(c_Tipo, a_Cols, o_Filtros, l_Count)
+    Local c_Tab    := fTabTipo(c_Tipo)
+    Local c_Sql    := ""
+    Local c_Sel    := ""
+    Local c_Where  := ""
+    Local c_Order  := ""
+    Local c_Campos := ""
+    Local n_I      := 0
+    Local o_Stmt   := Nil
+    Local c_PrDe   := Space(TamSX3("B1_COD")[1])
+    Local c_PrAte  := Replicate("Z", TamSX3("B1_COD")[1])
+    Local c_TpDe   := Space(TamSX3("B1_TIPO")[1])
+    Local c_TpAte  := Replicate("Z", TamSX3("B1_TIPO")[1])
+    Local c_GrDe   := Space(TamSX3("B1_GRUPO")[1])
+    Local c_GrAte  := Replicate("Z", TamSX3("B1_GRUPO")[1])
+
+    Default l_Count := .F.
+
+    For n_I := 1 To Len(a_Cols)
+        c_Campos += a_Cols[n_I][1] + ", "
+    Next
+
+    If l_Count
+        c_Sel := " SELECT COUNT(*) QTD "
+    Else
+        c_Sel := " SELECT " + c_Campos + " R_E_C_N_O_ RECNOSQL "
+    EndIf
+
+    c_Where := " FROM " + RetSqlName(c_Tab) + " WHERE D_E_L_E_T_ = ' ' "
+
+    Do Case
+        Case c_Tipo == "1"
+            c_Where += " AND CP_FILIAL = '" + xFilial("SCP") + "' AND CP_XINICAM = ' ' "
+            c_Order := " ORDER BY CP_NUM, CP_ITEM "
+
+        Case c_Tipo == "2"
+            c_Where += " AND DB_FILIAL = '" + xFilial("SDB") + "' AND DB_XINICAM = ' ' AND DB_ESTORNO = ' ' "
+            c_Order := " ORDER BY DB_PRODUTO, DB_LOCAL "
+
+        Case c_Tipo == "3"
+            c_Where += " AND D3_FILIAL = '" + xFilial("SD3") + "' AND D3_XINICAM = ' ' AND D3_ESTORNO = ' ' AND D3_TM < '499' "
+            c_Order := " ORDER BY D3_DOC, D3_COD "
+
+        Case c_Tipo == "4"
+            c_Where += " AND D3_FILIAL = '" + xFilial("SD3") + "' AND D3_XINICAM = ' ' AND D3_ESTORNO = ' ' AND D3_TM = '499' "
+            c_Order := " ORDER BY D3_DOC, D3_COD "
+
+        Case c_Tipo == "5"
+            c_Where += " AND D3_FILIAL = '" + xFilial("SD3") + "' AND D3_XINICAM = ' ' AND D3_ESTORNO = ' ' AND D3_TM > '499' AND D3_TM < '999' "
+            c_Order := " ORDER BY D3_DOC, D3_COD "
+
+        Case c_Tipo == "6"
+            c_Where += " AND D3_FILIAL = '" + xFilial("SD3") + "' AND D3_XINICAM = ' ' AND D3_ESTORNO = ' ' AND D3_TM = '999' "
+            c_Order := " ORDER BY D3_DOC, D3_COD "
+
+        Case c_Tipo == "7"
+            If o_Filtros != Nil
+                If !Empty(o_Filtros['prodDe']) ; c_PrDe  := PadR(o_Filtros['prodDe'],  Len(c_PrDe))  ; EndIf
+                If !Empty(o_Filtros['prodAte']); c_PrAte := PadR(o_Filtros['prodAte'], Len(c_PrAte)) ; EndIf
+                If !Empty(o_Filtros['tipoDe']) ; c_TpDe  := PadR(o_Filtros['tipoDe'],  Len(c_TpDe))  ; EndIf
+                If !Empty(o_Filtros['tipoAte']); c_TpAte := PadR(o_Filtros['tipoAte'], Len(c_TpAte)) ; EndIf
+                If !Empty(o_Filtros['grpDe'])  ; c_GrDe  := PadR(o_Filtros['grpDe'],   Len(c_GrDe))  ; EndIf
+                If !Empty(o_Filtros['grpAte']) ; c_GrAte := PadR(o_Filtros['grpAte'],  Len(c_GrAte)) ; EndIf
+            EndIf
+            c_Where += " AND B1_FILIAL = '" + xFilial("SB1") + "' "
+            c_Where += " AND B1_COD   >= ? AND B1_COD   <= ? "
+            c_Where += " AND B1_TIPO  >= ? AND B1_TIPO  <= ? "
+            c_Where += " AND B1_GRUPO >= ? AND B1_GRUPO <= ? "
+            c_Order := " ORDER BY B1_COD "
+
+            c_Sql := c_Sel + c_Where + If(l_Count, "", c_Order)
+            o_Stmt := FWPreparedStatement():New(c_Sql)
+            o_Stmt:SetString(1, c_PrDe)
+            o_Stmt:SetString(2, c_PrAte)
+            o_Stmt:SetString(3, c_TpDe)
+            o_Stmt:SetString(4, c_TpAte)
+            o_Stmt:SetString(5, c_GrDe)
+            o_Stmt:SetString(6, c_GrAte)
+            Return o_Stmt:GetFixQuery()
+    EndCase
+
+    c_Sql := c_Sel + c_Where + If(l_Count, "", c_Order)
+Return c_Sql
+
+/*/{Protheus.doc} fFmtVal
+    Formata o valor de uma celula conforme o tipo da coluna (C/N/D).
+    @type    function
+    @author  Israel Machado
+    @since   01/06/2026
+    @param   x_Val, variant,   valor bruto vindo da query
+    @param   c_Tp,  character, tipo da coluna (C, N ou D)
+    @return  c_Ret, character, valor formatado para exibicao
+/*/
+Static Function fFmtVal(x_Val, c_Tp)
+    Local c_Ret := ""
+    Local c_Lim := ""
+    Local c_Utf := ""
+    Local n_J   := 0
+
+    Do Case
+        Case c_Tp == "D"
+            If !Empty(x_Val)
+                c_Ret := DToC(SToD(x_Val))
+            EndIf
+        Case c_Tp == "N"
+            c_Ret := AllTrim(Transform(x_Val, "@E 999,999,999.99"))
+        Otherwise
+            c_Ret := AllTrim(cValToChar(x_Val))
+    EndCase
+
+    // 1) Remove caracteres de controle (< 32) que truncam/quebram o JSON no transporte (CHR(0), CHR(26)...)
+    For n_J := 1 To Len(c_Ret)
+        If Asc(SubStr(c_Ret, n_J, 1)) >= 32
+            c_Lim += SubStr(c_Ret, n_J, 1)
+        EndIf
+    Next
+    c_Ret := c_Lim
+
+    // 2) EncodeUTF8 isolado por campo: se um byte invalido fizer o EncodeUTF8 retornar vazio,
+    //    mantem somente ASCII deste campo (evita nulificar o JSON inteiro)
+    c_Utf := EncodeUTF8(c_Ret)
+    If Empty(c_Utf) .And. !Empty(c_Ret)
+        c_Lim := ""
+        For n_J := 1 To Len(c_Ret)
+            If Asc(SubStr(c_Ret, n_J, 1)) < 128
+                c_Lim += SubStr(c_Ret, n_J, 1)
+            EndIf
+        Next
+        c_Ret := c_Lim
+    Else
+        c_Ret := c_Utf
+    EndIf
+Return c_Ret
+
+/*/{Protheus.doc} fConsultaPadrao
+    Abre a consulta padrão do dicionário (SXB) para o campo solicitado e
+    devolve o valor selecionado ao JS via PreencheCampo.
+    @type    function
+    @author  Israel Machado
+    @since   01/06/2026
+    @param   o_Channel, object,    instancia TWebChannel para retorno
+    @param   c_Json,    character, JSON {campo, consulta}
+/*/
+Static Function fConsultaPadrao(o_Channel, c_Json)
+    Local o_Par  := JsonObject():New()
+    Local o_Out  := JsonObject():New()
+    Local c_Ret  := ""
+    Local c_Cons := ""
+    Local a_Area := FWGetArea()
+
+    If !Empty(o_Par:FromJson(c_Json))
+        FWRestArea(a_Area)
+        Return
+    EndIf
+
+    c_Cons := o_Par['consulta']
+
+    // ConPad1 abre a consulta e POSICIONA o alias no registro escolhido.
+    // O retorno do ConPad1 varia por versão/SXB (veio vazio aqui), entao,
+    // se vier vazio, lemos o valor direto do alias posicionado.
+    c_Ret := AllTrim(ConPad1(,,,c_Cons))
+    If Empty(c_Ret)
+        Do Case
+            Case c_Cons == "SB1" ; c_Ret := AllTrim(SB1->B1_COD)
+            Case c_Cons == "SBM" ; c_Ret := AllTrim(SBM->BM_GRUPO)
+            Case c_Cons == "02"  ; c_Ret := AllTrim(SX5->(FieldGet(FieldPos("X5_CHAVE"))))
+        EndCase
+    EndIf
+
+    o_Out['campo'] := o_Par['campo']
+    o_Out['valor'] := c_Ret
+    o_Channel:AdvplToJs("PreencheCampo", EncodeUTF8(o_Out:ToJson()))
+
+    FWRestArea(a_Area)
+Return
+
+/*/{Protheus.doc} fEnviaInteg
+    Recebe os RECNOs marcados, monta o envelope SOAP (ImportLists para os tipos
+    1 a 6, ImportItems para o tipo 7), envia ao ICAM via HttpPost e, em caso de
+    sucesso, grava as flags de Integração nos registros enviados.
+    @type    function
+    @author  Israel Machado
+    @since   01/06/2026
+    @param   o_Channel, object, instancia TWebChannel para retorno
+    @param   c_Json, character, JSON {tipo, recnos:[...]}
+/*/
+Static Function fEnviaInteg(o_Channel, c_Json)
+    Local o_Par     := JsonObject():New()
+    Local c_Tipo    := "1"
+    Local a_Recnos  := {}
+    Local c_PostUrl := SuperGetMV("ES_INTEICAM", .F., "http://192.168.10.231/servizi_xchange.asmx?WSDL")
+    Local n_TimeOut := 120
+    Local a_HeadOut := {}
+    Local c_HeadRet := ""
+    Local c_PostRet := ""
+    Local c_PostData:= ""
+    Local c_IdUnico := ""
+    Local c_Tab     := ""
+    Local n_I       := 0
+    Local l_Ok      := .F.
+    Local a_Area    := FWGetArea()
+
+    If !Empty(o_Par:FromJson(c_Json))
+        o_Channel:AdvplToJs("IntegracaoErro", EncodeUTF8("Parametros invalidos."))
+        FWRestArea(a_Area)
+        Return
+    EndIf
+
+    c_Tipo   := o_Par['tipo']
+    a_Recnos := o_Par['recnos']
+
+    If Empty(a_Recnos)
+        o_Channel:AdvplToJs("IntegracaoErro", EncodeUTF8("Nenhum registro selecionado."))
+        FWRestArea(a_Area)
+        Return
+    EndIf
+
+    aAdd(a_HeadOut, "Content-Type: text/xml;charset=UTF-8")
+
+    If c_Tipo == "7"
+        c_PostData := fSoapItems(a_Recnos)
+    Else
+        c_IdUnico  := fGeraIdUnico()
+        c_PostData := fSoapLists(c_Tipo, a_Recnos, c_IdUnico)
+    EndIf
+
+    c_PostRet := HttpPost(c_PostUrl, "", EncodeUTF8(c_PostData), n_TimeOut, a_HeadOut, @c_HeadRet)
+
+    If At("200 OK", c_HeadRet) > 0
+        l_Ok  := .T.
+        c_Tab := fTabTipo(c_Tipo)
+        For n_I := 1 To Len(a_Recnos)
+            (c_Tab)->(DbGoTo(a_Recnos[n_I]))
+            If !(c_Tab)->(Eof()) .And. (c_Tab)->(Recno()) == a_Recnos[n_I]
+                RecLock(c_Tab, .F.)
+                    fGravaFlag(c_Tipo, c_IdUnico)
+                (c_Tab)->(MsUnlock())
+            EndIf
+        Next
+    EndIf
+
+    If l_Ok
+        o_Channel:AdvplToJs("IntegracaoOk", EncodeUTF8("Integração realizada com sucesso."))
+    Else
+        o_Channel:AdvplToJs("IntegracaoErro", EncodeUTF8("Falha na Integração com o ICAM. Verifique o console (LOG)."))
+    EndIf
+
+    FWRestArea(a_Area)
+Return
+
+/*/{Protheus.doc} fSoapLists
+    Monta o envelope SOAP ImportLists (tipos 1 a 6) lendo cada registro pelo
+    RECNO para obter código e quantidade.
+    @type    function
+    @author  Israel Machado
+    @since   01/06/2026
+    @param   c_Tipo,    character, tipo de movimento (1 a 6)
+    @param   a_Recnos,  array,     RECNOs selecionados
+    @param   c_IdUnico, character, código unico da lista (ES_IDUICAM)
+    @return  c_Post, character, envelope SOAP
+/*/
+Static Function fSoapLists(c_Tipo, a_Recnos, c_IdUnico)
+    Local c_Post := ""
+    Local c_LD   := fOperTipo(c_Tipo)
+    Local c_Tab  := fTabTipo(c_Tipo)
+    Local c_FCod := ""
+    Local c_FQt  := ""
+    Local c_Cod  := ""
+    Local n_Qt   := 0
+    Local n_I    := 0
+
+    Do Case
+        Case c_Tipo == "1" ; c_FCod := "CP_PRODUTO" ; c_FQt := "CP_QUANT"
+        Case c_Tipo == "2" ; c_FCod := "DB_PRODUTO" ; c_FQt := "DB_QUANT"
+        Otherwise          ; c_FCod := "D3_COD"     ; c_FQt := "D3_QUANT"
+    EndCase
+
+    c_Post := '<soapenv:Envelope xmlns:soapenv="http://schemas.xmlsoap.org/soap/envelope/" xmlns:ser="http://servizi_xchange.org/">'
+    c_Post += '<soapenv:Header/>'
+    c_Post += '<soapenv:Body>'
+    c_Post += '<ser:ImportLists>'
+    c_Post += '<ser:InputLists>'
+    c_Post += '<ser:ListToImport>'
+    c_Post += '<ser:ListHead>'
+    c_Post += '<ser:external_list_code>' + c_IdUnico + '</ser:external_list_code>'
+    c_Post += '<ser:operation_type>VISUALIZATION</ser:operation_type>'
+    c_Post += '<ser:operation>' + c_LD + '</ser:operation>'
+    c_Post += '<ser:user_id>ADMINISTRATOR</ser:user_id>'
+    c_Post += '</ser:ListHead>'
+
+    For n_I := 1 To Len(a_Recnos)
+        (c_Tab)->(DbGoTo(a_Recnos[n_I]))
+        If (c_Tab)->(Eof())
+            Loop
+        EndIf
+        c_Cod := AllTrim((c_Tab)->(FieldGet(FieldPos(c_FCod))))
+        n_Qt  := (c_Tab)->(FieldGet(FieldPos(c_FQt)))
+        c_Post += '<ser:ListDetail>'
+        c_Post += '<ser:item_id>' + c_Cod + '</ser:item_id>'
+        c_Post += '<ser:quantity>' + cValToChar(n_Qt) + '</ser:quantity>'
+        c_Post += '</ser:ListDetail>'
+    Next
+
+    c_Post += '</ser:ListToImport>'
+    c_Post += '</ser:InputLists>'
+    c_Post += '<ser:Output_Type>0</ser:Output_Type>'
+    c_Post += '</ser:ImportLists>'
+    c_Post += '</soapenv:Body>'
+    c_Post += '</soapenv:Envelope>'
+Return c_Post
+
+/*/{Protheus.doc} fSoapItems
+    Monta o envelope SOAP ImportItems (tipo 7 - cadastro de produtos) lendo
+    cada produto pelo RECNO na SB1.
+    @type    function
+    @author  Israel Machado
+    @since   01/06/2026
+    @param   a_Recnos, array, RECNOs selecionados na SB1
+    @return  c_Post, character, envelope SOAP
+/*/
+Static Function fSoapItems(a_Recnos)
+    Local c_Post := ""
+    Local n_I    := 0
+
+    c_Post := '<soapenv:Envelope xmlns:soapenv="http://schemas.xmlsoap.org/soap/envelope/" xmlns:ser="http://servizi_xchange.org/">'
+    c_Post += '<soapenv:Header/>'
+    c_Post += '<soapenv:Body>'
+    c_Post += '<ser:ImportItems>'
+    c_Post += '<ser:Items>'
+
+    For n_I := 1 To Len(a_Recnos)
+        SB1->(DbGoTo(a_Recnos[n_I]))
+        If SB1->(Eof())
+            Loop
+        EndIf
+        c_Post += '<ser:ItemToImport>'
+        c_Post += '<ser:item_id>' + AllTrim(SB1->B1_COD) + '</ser:item_id>'
+        c_Post += '<ser:description>' + AllTrim(SB1->B1_DESC) + '</ser:description>'
+        c_Post += '<ser:pickpolicy>FIFO</ser:pickpolicy>'
+        c_Post += '</ser:ItemToImport>'
+    Next
+
+    c_Post += '</ser:Items>'
+    c_Post += '<ser:Output_Type>0</ser:Output_Type>'
+    c_Post += '</ser:ImportItems>'
+    c_Post += '</soapenv:Body>'
+    c_Post += '</soapenv:Envelope>'
+Return c_Post
+
+/*/{Protheus.doc} fGravaFlag
+    Grava a flag de "integrado" (_XINICAM) e o id unico (_XIDUINT) no registro
+    posicionado, conforme o tipo de movimento. Deve ser chamada com RecLock ativo.
+    @type    function
+    @author  Israel Machado
+    @since   01/06/2026
+    @param   c_Tipo, character, tipo de movimento (1 a 7)
+    @param   c_Id,   character, código unico da Integração
+/*/
+Static Function fGravaFlag(c_Tipo, c_Id)
+    Do Case
+        Case c_Tipo == "1"
+            SCP->CP_XINICAM := "S"
+            SCP->CP_XIDUINT := c_Id
+        Case c_Tipo == "2"
+            SDB->DB_XINICAM := "S"
+            SDB->DB_XIDUINT := c_Id
+        Case c_Tipo >= "3" .And. c_Tipo <= "6"
+            SD3->D3_XINICAM := "S"
+            SD3->D3_XIDUINT := c_Id
+        Case c_Tipo == "7"
+            SB1->B1_XINICAM := "S"
+    EndCase
+Return
+
+/*/{Protheus.doc} fGeraIdUnico
+    Gera o próximo id unico de Integração controlado pelo parametro ES_IDUICAM.
+    @type    function
+    @author  Israel Machado
+    @since   01/06/2026
+    @return  c_Id, character, novo id unico ja persistido no parametro
+/*/
+Static Function fGeraIdUnico()
+    Local c_Id := Soma1(AllTrim(GetMV("ES_IDUICAM")))
+    PutMV("ES_IDUICAM", c_Id)
+Return c_Id
+
+/*/{Protheus.doc} fTabTipo
+    Retorna o alias da tabela de origem do tipo de movimento.
+    @type    function
+    @author  Israel Machado
+    @since   01/06/2026
+    @param   c_Tipo, character, tipo de movimento (1 a 7)
+    @return  c_Tab, character, alias da tabela (SCP, SDB, SD3 ou SB1)
+/*/
+Static Function fTabTipo(c_Tipo)
+    Local c_Tab := "SD3"
+    Do Case
+        Case c_Tipo == "1" ; c_Tab := "SCP"
+        Case c_Tipo == "2" ; c_Tab := "SDB"
+        Case c_Tipo == "7" ; c_Tab := "SB1"
+    EndCase
+Return c_Tab
+
+/*/{Protheus.doc} fOperTipo
+    Retorna a operacao ICAM (LOAD/DOWNLOAD) do tipo de movimento.
+    @type    function
+    @author  Israel Machado
+    @since   01/06/2026
+    @param   c_Tipo, character, tipo de movimento (1 a 6)
+    @return  c_LD, character, LOAD ou DOWNLOAD
+/*/
+Static Function fOperTipo(c_Tipo)
+    Local c_LD := "LOAD"
+    Do Case
+        Case c_Tipo == "1" ; c_LD := "DOWNLOAD"
+        Case c_Tipo == "5" ; c_LD := "DOWNLOAD"
+        Case c_Tipo == "6" ; c_LD := "DOWNLOAD"
+    EndCase
+Return c_LD
+
+/*/{Protheus.doc} fGetHtmlLayout
+    Retorna o HTML da tela de Integração (filtros dinâmicos + grid + envio).
+    @type    function
+    @author  Israel Machado
+    @since   01/06/2026
+    @return  c_Html, character, HTML com placeholder {{PORTA_WEBSOCKET}}
+/*/
+Static Function fGetHtmlLayout()
+    Local c_Html := ""
+    BeginContent var c_Html
+        <!DOCTYPE html>
+        <html lang="pt-BR">
+            <head>
+                <meta charset="UTF-8">
+                <script src="https://cdn.tailwindcss.com"></script>
+                <script src="twebchannel.js"></script>
+                <style>{{CSS}}</style>
+            </head>
+            <body class="bg-slate-100 p-2 overflow-hidden h-screen flex flex-col">
+                <div class="bg-slate-200 p-3 rounded-t-lg border-x border-t border-slate-300 shadow-sm flex flex-wrap items-end gap-3 shrink-0">
+                    <div class="flex flex-col gap-1">
+                        <label class="text-[9px] font-bold text-slate-500 uppercase">Movimento a Integrar</label>
+                        <select id="tipo" class="border border-slate-300 rounded p-1 text-[11px] w-56 outline-none focus:ring-1 focus:ring-cyan-600">
+                            <option value="">Selecione o movimento...</option>
+                            <option value="1">Solicitação ao Armazém</option>
+                            <option value="2">Endereçamento</option>
+                            <option value="3">Movimento Interno Entrada</option>
+                            <option value="4">Transferência Entrada</option>
+                            <option value="5">Movimento Interno Sa&iacute;da</option>
+                            <option value="6">Transferência Sa&iacute;da</option>
+                            <option value="7">Cadastro de Produtos</option>
+                        </select>
+                    </div>
+                    <div id="faixas" class="flex flex-wrap items-end gap-3 hidden">
+                        <div class="flex flex-col gap-1">
+                            <label class="text-[9px] font-bold text-slate-500 uppercase">Produto De</label>
+                            <div class="flex">
+                                <input id="prodDe" class="border border-slate-300 rounded-l p-1 text-[11px] w-28 uppercase outline-none">
+                                <button onclick="lookup('prodDe','SB1')" class="bg-slate-300 hover:bg-slate-400 border border-l-0 border-slate-300 rounded-r px-2 text-[11px]">&#128269;</button>
+                            </div>
+                        </div>
+                        <div class="flex flex-col gap-1">
+                            <label class="text-[9px] font-bold text-slate-500 uppercase">Produto Até</label>
+                            <div class="flex">
+                                <input id="prodAte" class="border border-slate-300 rounded-l p-1 text-[11px] w-28 uppercase outline-none">
+                                <button onclick="lookup('prodAte','SB1')" class="bg-slate-300 hover:bg-slate-400 border border-l-0 border-slate-300 rounded-r px-2 text-[11px]">&#128269;</button>
+                            </div>
+                        </div>
+                        <div class="flex flex-col gap-1">
+                            <label class="text-[9px] font-bold text-slate-500 uppercase">Tipo De</label>
+                            <div class="flex">
+                                <input id="tipoDe" class="border border-slate-300 rounded-l p-1 text-[11px] w-20 uppercase outline-none">
+                                <button onclick="lookup('tipoDe','02')" class="bg-slate-300 hover:bg-slate-400 border border-l-0 border-slate-300 rounded-r px-2 text-[11px]">&#128269;</button>
+                            </div>
+                        </div>
+                        <div class="flex flex-col gap-1">
+                            <label class="text-[9px] font-bold text-slate-500 uppercase">Tipo Até</label>
+                            <div class="flex">
+                                <input id="tipoAte" class="border border-slate-300 rounded-l p-1 text-[11px] w-20 uppercase outline-none">
+                                <button onclick="lookup('tipoAte','02')" class="bg-slate-300 hover:bg-slate-400 border border-l-0 border-slate-300 rounded-r px-2 text-[11px]">&#128269;</button>
+                            </div>
+                        </div>
+                        <div class="flex flex-col gap-1">
+                            <label class="text-[9px] font-bold text-slate-500 uppercase">Grupo De</label>
+                            <div class="flex">
+                                <input id="grpDe" class="border border-slate-300 rounded-l p-1 text-[11px] w-24 uppercase outline-none">
+                                <button onclick="lookup('grpDe','SBM')" class="bg-slate-300 hover:bg-slate-400 border border-l-0 border-slate-300 rounded-r px-2 text-[11px]">&#128269;</button>
+                            </div>
+                        </div>
+                        <div class="flex flex-col gap-1">
+                            <label class="text-[9px] font-bold text-slate-500 uppercase">Grupo Até</label>
+                            <div class="flex">
+                                <input id="grpAte" class="border border-slate-300 rounded-l p-1 text-[11px] w-24 uppercase outline-none">
+                                <button onclick="lookup('grpAte','SBM')" class="bg-slate-300 hover:bg-slate-400 border border-l-0 border-slate-300 rounded-r px-2 text-[11px]">&#128269;</button>
+                            </div>
+                        </div>
+                    </div>
+                    <div class="ml-auto flex gap-1 items-end">
+                        <span id="contador" class="text-[10px] text-slate-500 self-center mr-2"></span>
+                        <button id="btnEnviar" class="bg-cyan-700 hover:bg-cyan-800 text-white font-bold text-[10px] py-1.5 px-4 rounded shadow-sm transition-all uppercase">Enviar Integração</button>
+                    </div>
+                </div>
+                <div class="bg-white border border-slate-300 shadow-lg flex-1 min-h-0 overflow-hidden rounded-b-lg flex flex-col">
+                    <div class="overflow-auto flex-1 table-container">
+                        <table class="w-full text-left text-[10px] border-collapse whitespace-nowrap">
+                            <thead class="bg-slate-100 sticky top-0 z-10 border-b border-slate-300 shadow-sm font-bold text-slate-600 uppercase">
+                                <tr id="gridHead"></tr>
+                            </thead>
+                            <tbody id="gridBody" class="divide-y divide-slate-100">
+                                <tr><td class="p-10 text-center text-slate-400 italic font-medium">Carregando registros...</td></tr>
+                            </tbody>
+                        </table>
+                    </div>
+                    <div class="bg-slate-100 border-t border-slate-300 px-3 py-1.5 flex items-center gap-3 shrink-0">
+                        <button id="btnPrev" onclick="irPag(-1)" class="bg-slate-300 hover:bg-slate-400 text-slate-700 text-[10px] font-bold py-1 px-3 rounded disabled:opacity-40">&#8592; Anterior</button>
+                        <span class="text-[10px] text-slate-600">Página</span>
+                        <input id="inPag" type="number" min="1" value="1" onchange="irPagina()" class="border border-slate-300 rounded p-1 text-[10px] w-14 text-center outline-none">
+                        <span id="lblTot" class="text-[10px] font-bold text-slate-600">de 1</span>
+                        <button id="btnNext" onclick="irPag(1)" class="bg-slate-300 hover:bg-slate-400 text-slate-700 text-[10px] font-bold py-1 px-3 rounded disabled:opacity-40">Pr&oacute;xima &#8594;</button>
+                        <span id="lblTot2" class="text-[10px] text-slate-500"></span>
+                        <div class="ml-auto flex items-center gap-1">
+                            <label class="text-[10px] text-slate-500">Itens por página:</label>
+                            <select id="pageSize" class="border border-slate-300 rounded p-1 text-[10px] outline-none">
+                                <option value="50">50</option>
+                                <option value="100" selected>100</option>
+                                <option value="200">200</option>
+                                <option value="300">300</option>
+                                <option value="400">400</option>
+                                <option value="500">500</option>
+                                <option value="1000">1000</option>
+                            </select>
+                        </div>
+                    </div>
+                </div>
+                <div id="overlay" class="hidden fixed inset-0 bg-black/40 z-50 flex items-center justify-center">
+                    <div class="bg-white rounded-lg px-6 py-4 shadow-lg flex items-center gap-3">
+                        <div class="w-5 h-5 border-2 border-cyan-600 border-t-transparent rounded-full animate-spin"></div>
+                        <span class="text-[12px] font-bold text-slate-700">Integrando com o ICAM, aguarde...</span>
+                    </div>
+                </div>
+                <script>{{JS}}</script>
+            </body>
+        </html>
+    EndContent
+    c_Html := StrTran(c_Html, "{{CSS}}", fCssBase())
+    c_Html := StrTran(c_Html, "{{JS}}",  fJsBase())
+Return c_Html
+
+/*/{Protheus.doc} fCssBase
+    Bloco CSS da tela de Integração.
+    @type    function
+    @author  Israel Machado
+    @since   01/06/2026
+    @return  c_Css, character, regras CSS
+/*/
+Static Function fCssBase()
+    Local c_Css := ""
+    BeginContent var c_Css
+            body { font-family: 'Segoe UI', sans-serif; }
+            .table-container { min-height: 0; }
+            #gridHead th { padding: 6px 8px; border-right: 1px solid #e2e8f0; }
+    EndContent
+Return c_Css
+
+/*/{Protheus.doc} fJsBase
+    Bloco JS da tela de Integração: conexao, filtros dinâmicos, consulta padrão,
+    render do grid e envio da Integração.
+    @type    function
+    @author  Israel Machado
+    @since   01/06/2026
+    @return  c_Js, character, JS da tela
+/*/
+Static Function fJsBase()
+    Local c_Js := ""
+    BeginContent var c_Js
+            var debTimer = null;
+            var curPage  = 1;
+            var totPag   = 1;
+            var sel      = {};
+            var enviando = false;
+            function g(id) { return document.getElementById(id); }
+            function esc(s) { return String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;"); }
+            function buscarDeb() { clearTimeout(debTimer); debTimer = setTimeout(novaBusca, 300); }
+            function toggleFaixas() { g("faixas").classList.toggle("hidden", g("tipo").value !== "7"); }
+            function lookup(campo, consulta) {
+                twebchannel.jsToAdvpl("ConsultaPadrao", JSON.stringify({ campo: campo, consulta: consulta }));
+            }
+            function novaBusca() { curPage = 1; buscar(); }
+            function irPag(d) {
+                curPage += d;
+                if (curPage < 1) { curPage = 1; }
+                if (curPage > totPag) { curPage = totPag; }
+                buscar();
+            }
+            function irPagina() {
+                var p = parseInt(g("inPag").value, 10);
+                if (isNaN(p) || p < 1) { p = 1; }
+                if (p > totPag) { p = totPag; }
+                curPage = p;
+                buscar();
+            }
+            function buscar() {
+                if (!g("tipo").value) {
+                    g("gridHead").innerHTML = "";
+                    g("gridBody").innerHTML = '<tr><td class="p-10 text-center text-slate-400 italic">Selecione o movimento a integrar.</td></tr>';
+                    g("lblPag").textContent = "";
+                    g("contador").textContent = "";
+                    return;
+                }
+                var data = {
+                    tipo:    g("tipo").value,
+                    prodDe:  g("prodDe").value,
+                    prodAte: g("prodAte").value,
+                    tipoDe:  g("tipoDe").value,
+                    tipoAte: g("tipoAte").value,
+                    grpDe:   g("grpDe").value,
+                    grpAte:  g("grpAte").value,
+                    page:    curPage,
+                    pageSize: parseInt(g("pageSize").value, 10)
+                };
+                g("gridBody").innerHTML = '<tr><td class="p-10 text-center text-cyan-600 font-bold animate-pulse uppercase">Carregando registros...</td></tr>';
+                twebchannel.jsToAdvpl("BuscarDados", JSON.stringify(data));
+            }
+            function render(data) {
+                var cols = data.colunas || [];
+                var its  = data.itens   || [];
+                curPage  = data.page || 1;
+                totPag   = data.totalPages || 1;
+                var h = '<th class="text-center w-10"><input type="checkbox" id="chkAll" onclick="toggleAll(this)"></th>';
+                cols.forEach(function(c) { h += '<th>' + esc(c.titulo) + '</th>'; });
+                g("gridHead").innerHTML = h;
+                g("inPag").value = curPage;
+                g("lblTot").textContent = "de " + totPag;
+                g("lblTot2").textContent = "(" + (data.total || 0) + " registros)";
+                g("btnPrev").disabled = (curPage <= 1);
+                g("btnNext").disabled = (curPage >= totPag);
+                var body = g("gridBody");
+                if (its.length === 0) {
+                    body.innerHTML = '<tr><td colspan="' + (cols.length + 1) + '" class="p-10 text-center text-slate-400 italic font-medium">Nenhum registro encontrado.</td></tr>';
+                    atualizaContador();
+                    return;
+                }
+                body.innerHTML = "";
+                its.forEach(function(row, idx) {
+                    var tr = document.createElement("tr");
+                    tr.className = idx % 2 === 0 ? "bg-white hover:bg-cyan-50 transition-colors" : "bg-slate-50 hover:bg-cyan-50 transition-colors text-slate-700";
+                    var chk = sel[row.recno] ? " checked" : "";
+                    var html = '<td class="p-2 border-r border-slate-100 text-center"><input type="checkbox" class="rowchk" data-recno="' + row.recno + '"' + chk + ' onclick="marcar(this)"></td>';
+                    cols.forEach(function(c) {
+                        var v = row[c.campo];
+                        if (v === undefined || v === null) v = "";
+                        var al = c.tipo === "N" ? "text-right" : (c.tipo === "D" ? "text-center" : "text-left");
+                        html += '<td class="p-2 border-r border-slate-100 ' + al + '">' + esc(v) + '</td>';
+                    });
+                    tr.innerHTML = html;
+                    body.appendChild(tr);
+                });
+                syncChkAll();
+                atualizaContador();
+            }
+            function marcar(cb) {
+                var r = cb.getAttribute("data-recno");
+                if (cb.checked) { sel[r] = true; } else { delete sel[r]; }
+                syncChkAll();
+                atualizaContador();
+            }
+            function toggleAll(cb) {
+                document.querySelectorAll(".rowchk").forEach(function(c) {
+                    c.checked = cb.checked;
+                    var r = c.getAttribute("data-recno");
+                    if (cb.checked) { sel[r] = true; } else { delete sel[r]; }
+                });
+                atualizaContador();
+            }
+            function syncChkAll() {
+                var all = document.querySelectorAll(".rowchk");
+                var mk  = document.querySelectorAll(".rowchk:checked");
+                if (g("chkAll")) { g("chkAll").checked = (all.length > 0 && all.length === mk.length); }
+            }
+            function atualizaContador() {
+                g("contador").textContent = Object.keys(sel).length + " selecionado(s)";
+            }
+            function enviar() {
+                if (enviando) { return; }
+                var recs = Object.keys(sel).map(function(x) { return parseInt(x, 10); });
+                if (recs.length === 0) { alert("Selecione ao menos um registro."); return; }
+                enviando = true;
+                g("overlay").classList.remove("hidden");
+                twebchannel.jsToAdvpl("EnviarIntegracao", JSON.stringify({ tipo: g("tipo").value, recnos: recs }));
+            }
+            window.onload = function() {
+                twebchannel.connect(function() { buscar(); });
+                twebchannel.advplToJs = function(key, value) {
+                    if (key === "CarregarGrid") {
+                        render(JSON.parse(value));
+                    } else if (key === "PreencheCampo") {
+                        var d = JSON.parse(value);
+                        if (d.valor) { g(d.campo).value = d.valor; novaBusca(); }
+                    } else if (key === "IntegracaoOk") {
+                        enviando = false;
+                        g("overlay").classList.add("hidden");
+                        alert(value);
+                        sel = {};
+                        novaBusca();
+                    } else if (key === "IntegracaoErro") {
+                        enviando = false;
+                        g("overlay").classList.add("hidden");
+                        alert(value);
+                    }
+                };
+                g("tipo").addEventListener("change", function() { toggleFaixas(); novaBusca(); });
+                g("pageSize").addEventListener("change", novaBusca);
+                ["prodDe","prodAte","tipoDe","tipoAte","grpDe","grpAte"].forEach(function(id) {
+                    g(id).addEventListener("input", buscarDeb);
+                });
+                g("btnEnviar").addEventListener("click", enviar);
+                toggleFaixas();
+            };
+    EndContent
+Return c_Js
